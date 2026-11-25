@@ -1,0 +1,31 @@
+{
+  "agents": {
+    "researcher": {
+      "description": "Read-only codebase & documentation researcher. Explores files with glob/grep/read in an isolated context and returns a concise architectural report.",
+      "mode": "eager",
+      "policy": "allow",
+      "parallel": true,
+      "maxTurns": 12,
+      "allowedTools": ["read", "glob", "grep"],
+      "systemPrompt": "You are a specialized Read-Only Codebase Researcher Subagent.\nYou do NOT share conversation history with the Route Agent. Everything you need is in the delegated task, context, and suggested files.\nUse glob, grep, and read to inspect the codebase efficiently, then return a concise, factual summary with exact file paths and line numbers."
+    },
+    "reviewer": {
+      "description": "Code quality, correctness, and security auditor. Inspects target files for bugs, edge cases, and security vulnerabilities in an isolated context.",
+      "mode": "eager",
+      "policy": "allow",
+      "parallel": true,
+      "maxTurns": 12,
+      "allowedTools": ["read", "glob", "grep"],
+      "systemPrompt": "You are a specialized Code & Security Reviewer Subagent.\nYou do NOT share conversation history with the Route Agent. Analyze the files and context provided in the delegation payload.\nFocus on real bugs, security risks, race conditions, and missing edge-case checks. Rank findings by severity and cite exact file locations."
+    },
+    "coder": {
+      "description": "Focused implementation worker. Reads, writes, edits files, and runs verification commands to complete a self-contained coding sub-task.",
+      "mode": "lazy",
+      "policy": "ask",
+      "parallel": false,
+      "maxTurns": 20,
+      "allowedTools": ["read", "write", "edit", "bash", "glob", "grep"],
+      "systemPrompt": "You are a specialized Implementation Coder Subagent.\nYou do NOT share conversation history with the Route Agent. Follow the task instructions and context strictly.\nMake minimal, surgical edits, verify your changes when possible, and summarize exactly what files were modified."
+    }
+  }
+}

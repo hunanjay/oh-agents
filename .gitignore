@@ -1,0 +1,5 @@
+node_modules
+dist
+.oh-agents
+.DS_Store
+.env
