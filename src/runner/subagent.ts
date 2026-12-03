@@ -1,15 +1,18 @@
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
   AnthropicProvider,
   CredentialStore,
   DeepSeekProvider,
   EventBus,
+  McpGatewayClient,
   OpenAICompatibleProvider,
   ReplayProvider,
   RulePolicy,
   ToolRegistry,
   createPiTools,
   run,
+  type ArgPolicyMatcher,
   type LLMProvider,
 } from 'openharness'
 import type {
@@ -17,6 +20,8 @@ import type {
   RouteHandoffPayload,
   SubagentConfigEntry,
   SubagentExecutionResult,
+  SubagentProgressEvent,
+  SubagentTraceStep,
 } from '../types.js'
 
 /**
@@ -41,6 +46,74 @@ export interface SubagentRunnerOptions {
   readonly credentialStore?: CredentialStore
   readonly providerFactory?: (agentName: string, entry: SubagentConfigEntry, payload: RouteHandoffPayload) => LLMProvider
   readonly defaultCwd?: string
+  /** Optional oh-mcp gateway base URL for bridging allowed MCP tools into subagents. */
+  readonly mcpGatewayUrl?: string
+  /** Optional pre-configured McpGatewayClient (overrides mcpGatewayUrl; useful for testing). */
+  readonly mcpClient?: McpGatewayClient
+  /** Optional progress listener for live subagent execution visibility. */
+  readonly onProgress?: (event: SubagentProgressEvent) => void
+  /** Optional runId override for correlating progress events. */
+  readonly runId?: string
+}
+
+const DEFAULT_DANGEROUS_BASH_PATTERNS: readonly RegExp[] = [
+  /\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+\/(?:\s|$)/,
+  /\brm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+\/(?:\s|$)/,
+  /\bmkfs(?:\.[a-z0-9]+)?\b/i,
+  /\bdd\s+if=/i,
+  /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+  /\b(?:shutdown|reboot|halt|poweroff)\b/i,
+  /\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba)?sh\b/i,
+]
+
+/** Match a tool name against a subagent's allowedTools list (supports exact names, `*`, and `prefix*` wildcards). */
+export function matchesAllowedTool(toolName: string, allowedTools: readonly string[]): boolean {
+  for (const pattern of allowedTools) {
+    if (pattern === '*' || pattern === toolName) return true
+    if (pattern.endsWith('*') && toolName.startsWith(pattern.slice(0, -1))) return true
+  }
+  return false
+}
+
+function needsMcpTools(allowedTools: readonly string[]): boolean {
+  return allowedTools.some(p => p === '*' || p.includes('__') || p.startsWith('mcp_'))
+}
+
+function buildSubagentPolicy(entry: SubagentConfigEntry): RulePolicy {
+  const deny: string[] = []
+  const allow: string[] = []
+
+  if (entry.toolPolicies) {
+    for (const [tool, verdict] of Object.entries(entry.toolPolicies)) {
+      // Subagents run headlessly without interactive HITL prompts, so both 'deny' and 'ask' are blocked.
+      if (verdict === 'deny' || verdict === 'ask') deny.push(tool)
+      else allow.push(tool)
+    }
+  }
+
+  const bashPatterns: RegExp[] = [...DEFAULT_DANGEROUS_BASH_PATTERNS]
+  for (const raw of entry.denyBashPatterns ?? []) {
+    try {
+      bashPatterns.push(new RegExp(raw, 'i'))
+    } catch {
+      // Ignore malformed user regex rather than crashing the subagent.
+    }
+  }
+
+  const rules: Record<string, ArgPolicyMatcher> = {
+    bash: args => {
+      const cmd = typeof args['command'] === 'string' ? args['command'] : ''
+      if (bashPatterns.some(re => re.test(cmd))) return 'deny'
+      return undefined
+    },
+  }
+
+  return new RulePolicy({
+    allow,
+    deny,
+    rules,
+    defaultVerdict: 'allow',
+  })
 }
 
 export function resolveSubagentProvider(
@@ -132,23 +205,103 @@ export async function runIsolatedSubagent(
     ? options.providerFactory(agentName, entry, payload)
     : resolveSubagentProvider(agentName, entry, payload, credentialStore)
 
-  const allowedSet = new Set(entry.allowedTools ?? ['read', 'glob', 'grep'])
+  const allowedTools = entry.allowedTools ?? ['read', 'glob', 'grep']
   const tools = new ToolRegistry()
   for (const tool of createPiTools(cwd)) {
-    if (allowedSet.has(tool.name) || allowedSet.has('*')) {
+    if (matchesAllowedTool(tool.name, allowedTools)) {
       tools.register(tool)
     }
+  }
+
+  if (needsMcpTools(allowedTools)) {
+    const mcpClient =
+      options.mcpClient ?? (options.mcpGatewayUrl ? new McpGatewayClient({ baseUrl: options.mcpGatewayUrl }) : undefined)
+    if (mcpClient) {
+      try {
+        const mcpTools = await mcpClient.listTools(signal)
+        for (const tool of mcpTools) {
+          if (matchesAllowedTool(tool.name, allowedTools)) {
+            tools.register(tool)
+          }
+        }
+      } catch {
+        // Proceed with built-in tools if oh-mcp gateway is offline.
+      }
+    }
+  }
+
+  const runId = options.runId ?? `subrun_${randomUUID().slice(0, 8)}`
+  const emitProgress = (ev: Omit<SubagentProgressEvent, 'runId' | 'agent' | 'timestamp'> & { timestamp?: number }) => {
+    options.onProgress?.({
+      runId,
+      agent: agentName,
+      timestamp: ev.timestamp ?? Date.now(),
+      ...ev,
+    })
   }
 
   const events = new EventBus()
   let toolCalls = 0
   let inputTokens = 0
   let outputTokens = 0
+  const steps: SubagentTraceStep[] = []
   events.on(ev => {
-    if (ev.type === 'tool/result') toolCalls++
-    if (ev.type === 'llm/response' && ev.output.usage) {
+    if (ev.type === 'run/start') {
+      emitProgress({ type: 'run/start', summary: payload.task.slice(0, 120), timestamp: ev.timestamp })
+    } else if (ev.type === 'turn/start') {
+      emitProgress({ type: 'turn/start', turn: ev.turn, timestamp: ev.timestamp })
+    } else if (ev.type === 'tool/start') {
+      emitProgress({ type: 'tool/start', turn: ev.turn, tool: ev.tool, timestamp: ev.timestamp })
+    } else if (ev.type === 'tool/result') {
+      toolCalls++
+      const durationMs = Math.max(0, Math.round(ev.durationMs))
+      const preview = ev.output.length > 160 ? `${ev.output.slice(0, 160)}...` : ev.output
+      steps.push({
+        turn: ev.turn,
+        tool: ev.tool,
+        durationMs,
+        isError: Boolean(ev.isError),
+        preview,
+      })
+      emitProgress({
+        type: 'tool/result',
+        turn: ev.turn,
+        tool: ev.tool,
+        durationMs,
+        isError: Boolean(ev.isError),
+        summary: preview,
+        timestamp: ev.timestamp,
+      })
+    } else if (ev.type === 'tool/error') {
+      const durationMs = Math.max(0, Math.round(ev.durationMs))
+      steps.push({
+        turn: ev.turn,
+        tool: ev.tool,
+        durationMs,
+        isError: true,
+        preview: ev.error,
+      })
+      emitProgress({
+        type: 'tool/error',
+        turn: ev.turn,
+        tool: ev.tool,
+        durationMs,
+        isError: true,
+        summary: ev.error,
+        timestamp: ev.timestamp,
+      })
+    } else if (ev.type === 'llm/response' && ev.output.usage) {
       inputTokens += ev.output.usage.inputTokens
       outputTokens += ev.output.usage.outputTokens
+    } else if (ev.type === 'run/end') {
+      emitProgress({
+        type: 'run/end',
+        turn: ev.turns,
+        durationMs: Math.max(1, Math.round(ev.durationMs ?? 0)),
+        isError: ev.reason === 'failed' || ev.reason === 'max_tokens',
+        summary: ev.error ?? ev.reason,
+        timestamp: ev.timestamp,
+      })
     }
   })
 
@@ -157,9 +310,9 @@ export async function runIsolatedSubagent(
     task: handoffTask,
     provider,
     tools,
-    // Inside the isolated subagent run, allowed tools execute autonomously once the Route Agent approved the delegation.
-    policy: new RulePolicy({ defaultVerdict: 'allow' }),
-    mode: 'full_access',
+    // Enforce per-subagent RulePolicy (dangerous bash guards + explicit toolPolicies) instead of bypassing policy.
+    policy: buildSubagentPolicy(entry),
+    mode: 'ask_for_approve',
     cwd,
     maxTurns: entry.maxTurns ?? 12,
     system: {
@@ -190,5 +343,6 @@ export async function runIsolatedSubagent(
     toolCalls,
     inputTokens,
     outputTokens,
+    ...(steps.length > 0 ? { steps } : {}),
   }
 }

@@ -16,6 +16,10 @@ export interface SubagentConfigEntry {
   readonly thinking?: boolean
   readonly maxTurns?: number
   readonly allowedTools?: readonly string[]
+  /** Optional per-tool policy overrides enforced inside the subagent run (e.g. `{ bash: 'deny' }`). */
+  readonly toolPolicies?: Readonly<Record<string, PolicyAction>>
+  /** Optional extra regex patterns denied for `bash` command arguments inside the subagent run. */
+  readonly denyBashPatterns?: readonly string[]
 }
 
 export interface SubagentStatus extends SubagentConfigEntry {
@@ -69,6 +73,37 @@ export interface RouteHandoffPayload {
   }
 }
 
+export interface SubagentTraceStep {
+  readonly turn: number
+  readonly tool: string
+  readonly durationMs: number
+  readonly isError: boolean
+  readonly preview: string
+}
+
+export interface SubagentProgressEvent {
+  readonly runId: string
+  readonly agent: string
+  readonly type: 'run/start' | 'turn/start' | 'tool/start' | 'tool/result' | 'tool/error' | 'run/end'
+  readonly turn?: number
+  readonly tool?: string
+  readonly isError?: boolean
+  readonly durationMs?: number
+  readonly summary?: string
+  readonly timestamp: number
+}
+
+export interface ActiveSubagentRun {
+  readonly runId: string
+  readonly agent: string
+  readonly task: string
+  readonly startedAt: number
+  readonly turns: number
+  readonly toolCalls: number
+  readonly lastTool?: string
+  readonly lastEventAt: number
+}
+
 export interface SubagentExecutionResult {
   readonly content: string
   readonly isError?: boolean
@@ -77,6 +112,7 @@ export interface SubagentExecutionResult {
   readonly toolCalls: number
   readonly inputTokens: number
   readonly outputTokens: number
+  readonly steps?: readonly SubagentTraceStep[]
 }
 
 export interface AgentCallLog {
@@ -93,6 +129,7 @@ export interface AgentCallLog {
   readonly durationMs: number
   readonly isError: boolean
   readonly preview: string
+  readonly steps?: readonly SubagentTraceStep[]
 }
 
 export const SUBAGENT_HANDOFF_SCHEMA: Record<string, unknown> = {

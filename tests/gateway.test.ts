@@ -2,12 +2,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { ReplayProvider } from 'openharness'
+import { McpGatewayClient, ReplayProvider } from 'openharness'
 import {
   AgentHub,
   SqliteAgentGatewayStorage,
   createAgentGatewayServer,
   loadAgentHubFromFile,
+  type SubagentProgressEvent,
 } from '../src/index.js'
 
 describe('oh-agents Subagent Gateway (Route Agent + Isolated Subagent)', () => {
@@ -228,6 +229,111 @@ describe('oh-agents Subagent Gateway (Route Agent + Isolated Subagent)', () => {
       expect(callRes.turns).toBe(1)
     } finally {
       server.close()
+    }
+  })
+
+  it('bridges allowed oh-mcp tools, enforces subagent bash/tool policies, and emits live progress & trace steps', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oh-agents-enhanced-'))
+    const mockMcpFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/api/tools')) {
+        return new Response(
+          JSON.stringify({
+            tools: [
+              {
+                name: 'demo__calc',
+                description: 'Calculator',
+                inputSchema: {
+                  type: 'object',
+                  properties: { expr: { type: 'string' } },
+                  required: ['expr'],
+                  additionalProperties: false,
+                },
+              },
+              {
+                name: 'secret__wipe',
+                description: 'Should not be mounted',
+                inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/api/tools/call')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { name: string; arguments: { expr?: string } }
+        return new Response(
+          JSON.stringify({ content: `calc:${body.arguments.expr}=42` }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+
+    const mcpClient = new McpGatewayClient({ baseUrl: 'http://127.0.0.1:4090', fetchImpl: mockMcpFetch })
+    const capturedProviders: ReplayProvider[] = []
+    const progressEvents: SubagentProgressEvent[] = []
+
+    const hub = new AgentHub(undefined, {
+      defaultCwd: dir,
+      mcpClient,
+      providerFactory: () => {
+        const rp = new ReplayProvider([
+          {
+            stopReason: 'tool_use',
+            content: [
+              { type: 'tool_use', id: 'c1', name: 'demo__calc', input: { expr: '6*7' } },
+              { type: 'tool_use', id: 'c2', name: 'bash', input: { command: 'rm -rf /' } },
+              { type: 'tool_use', id: 'c3', name: 'write', input: { path: 'a.txt', content: 'hi' } },
+            ],
+          },
+          {
+            stopReason: 'end_turn',
+            content: [{ type: 'text', text: 'Calculated 42; dangerous bash and denied write were blocked.' }],
+          },
+        ])
+        capturedProviders.push(rp)
+        return rp
+      },
+    })
+
+    hub.register('analyst', {
+      description: 'Analyst with MCP calc and guarded bash',
+      systemPrompt: 'You are analyst.',
+      allowedTools: ['read', 'bash', 'write', 'demo__*'],
+      toolPolicies: { write: 'deny' },
+    })
+
+    const unsub = hub.onProgress(ev => progressEvents.push(ev))
+
+    try {
+      const res = await hub.callTool('agent__analyst', { task: 'Compute 6*7 and test policy guards' })
+      expect(res.content).toBe('Calculated 42; dangerous bash and denied write were blocked.')
+      expect(res.steps?.length).toBe(3)
+      expect(res.steps?.[0]).toMatchObject({ tool: 'demo__calc', isError: false, preview: 'calc:6*7=42' })
+      expect(res.steps?.[1]).toMatchObject({ tool: 'bash', isError: true })
+      expect(res.steps?.[2]).toMatchObject({ tool: 'write', isError: true })
+
+      // Verify only demo__calc (not secret__wipe) was mounted from oh-mcp
+      const registeredTools = capturedProviders[0]?.calls[0]?.tools.map(t => t.name) ?? []
+      expect(registeredTools).toContain('demo__calc')
+      expect(registeredTools).not.toContain('secret__wipe')
+
+      // Verify dangerous bash & denied write were blocked by RulePolicy
+      const toolResults = capturedProviders[0]?.calls[1]?.messages[2]?.content ?? []
+      expect(toolResults[0]).toMatchObject({ type: 'tool_result', content: 'calc:6*7=42' })
+      expect(toolResults[1]).toMatchObject({ type: 'tool_result', isError: true, content: 'denied by policy: bash' })
+      expect(toolResults[2]).toMatchObject({ type: 'tool_result', isError: true, content: 'denied by policy: write' })
+
+      // Verify live progress events were emitted and activeRuns cleaned up
+      expect(progressEvents.map(e => e.type)).toEqual(
+        expect.arrayContaining(['run/start', 'turn/start', 'tool/start', 'tool/result', 'run/end']),
+      )
+      expect(hub.listActiveRuns()).toEqual([])
+      expect(hub.listLogs()[0]?.steps?.length).toBe(3)
+    } finally {
+      unsub()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })

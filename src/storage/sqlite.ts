@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { AgentCallLog, PolicyAction, SubagentConfigEntry } from '../types.js'
+import type { AgentCallLog, PolicyAction, SubagentConfigEntry, SubagentTraceStep } from '../types.js'
 
 export interface PersistedSubagentRecord {
   readonly name: string
@@ -61,10 +61,16 @@ export class SqliteAgentGatewayStorage implements AgentGatewayStorage {
         tool_calls INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL,
         is_error INTEGER NOT NULL,
-        preview TEXT NOT NULL
+        preview TEXT NOT NULL,
+        steps_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_logs_ts ON agent_logs(timestamp DESC);
     `)
+    try {
+      this.db.exec('ALTER TABLE agent_logs ADD COLUMN steps_json TEXT')
+    } catch {
+      // Column already exists on migrated databases.
+    }
   }
 
   loadAgents(): PersistedSubagentRecord[] {
@@ -118,7 +124,7 @@ export class SqliteAgentGatewayStorage implements AgentGatewayStorage {
   loadLogs(limit = 200): AgentCallLog[] {
     const rows = this.db
       .prepare(
-        `SELECT id, timestamp, client, agent, namespaced_tool, task, has_context, files_json, turns, tool_calls, duration_ms, is_error, preview
+        `SELECT id, timestamp, client, agent, namespaced_tool, task, has_context, files_json, turns, tool_calls, duration_ms, is_error, preview, steps_json
          FROM agent_logs ORDER BY timestamp DESC LIMIT ?`,
       )
       .all(limit) as Array<{
@@ -135,29 +141,34 @@ export class SqliteAgentGatewayStorage implements AgentGatewayStorage {
       duration_ms: number
       is_error: number
       preview: string
+      steps_json: string | null
     }>
-    return rows.map(r => ({
-      id: r.id,
-      timestamp: r.timestamp,
-      client: r.client,
-      agent: r.agent,
-      namespacedTool: r.namespaced_tool,
-      task: r.task,
-      hasContext: Boolean(r.has_context),
-      files: JSON.parse(r.files_json) as string[],
-      turns: r.turns,
-      toolCalls: r.tool_calls,
-      durationMs: r.duration_ms,
-      isError: Boolean(r.is_error),
-      preview: r.preview,
-    }))
+    return rows.map(r => {
+      const steps = r.steps_json ? (JSON.parse(r.steps_json) as SubagentTraceStep[]) : undefined
+      return {
+        id: r.id,
+        timestamp: r.timestamp,
+        client: r.client,
+        agent: r.agent,
+        namespacedTool: r.namespaced_tool,
+        task: r.task,
+        hasContext: Boolean(r.has_context),
+        files: JSON.parse(r.files_json) as string[],
+        turns: r.turns,
+        toolCalls: r.tool_calls,
+        durationMs: r.duration_ms,
+        isError: Boolean(r.is_error),
+        preview: r.preview,
+        ...(steps && steps.length > 0 ? { steps } : {}),
+      }
+    })
   }
 
   appendLog(log: AgentCallLog): void {
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO agent_logs (id, timestamp, client, agent, namespaced_tool, task, has_context, files_json, turns, tool_calls, duration_ms, is_error, preview)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO agent_logs (id, timestamp, client, agent, namespaced_tool, task, has_context, files_json, turns, tool_calls, duration_ms, is_error, preview, steps_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         log.id,
@@ -173,6 +184,7 @@ export class SqliteAgentGatewayStorage implements AgentGatewayStorage {
         log.durationMs,
         log.isError ? 1 : 0,
         log.preview,
+        log.steps && log.steps.length > 0 ? JSON.stringify(log.steps) : null,
       )
   }
 

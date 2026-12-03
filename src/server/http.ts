@@ -102,11 +102,38 @@ export function createAgentGatewayServer(hub: AgentHub): Server {
             agents: hub.listAgents(),
             activeTools: hub.listTools(),
             catalogTools: hub.listCatalogTools(true),
+            activeRuns: hub.listActiveRuns(),
             logs: hub.listLogs(100),
             policies: hub.getAllPolicies(),
           },
           origin,
         )
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/runs/active') {
+        sendJson(res, 200, { activeRuns: hub.listActiveRuns() }, origin)
+        return
+      }
+
+      if (req.method === 'GET' && url.pathname === '/api/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          ...(origin ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {}),
+        })
+        res.write(`event: snapshot\ndata: ${JSON.stringify({ activeRuns: hub.listActiveRuns() })}\n\n`)
+        const unsubscribe = hub.onProgress(event => {
+          res.write(`event: subagent_progress\ndata: ${JSON.stringify(event)}\n\n`)
+        })
+        const heartbeat = setInterval(() => {
+          res.write(': heartbeat\n\n')
+        }, 15_000)
+        req.on('close', () => {
+          clearInterval(heartbeat)
+          unsubscribe()
+        })
         return
       }
 

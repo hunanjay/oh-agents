@@ -5,6 +5,7 @@ import {
   SUBAGENT_HANDOFF_SCHEMA,
   formatNamespacedAgent,
   parseNamespacedAgent,
+  type ActiveSubagentRun,
   type AgentCallLog,
   type AgentToolSchema,
   type ExposureMode,
@@ -12,7 +13,9 @@ import {
   type RouteHandoffPayload,
   type SubagentConfigEntry,
   type SubagentExecutionResult,
+  type SubagentProgressEvent,
   type SubagentStatus,
+  type SubagentTraceStep,
 } from '../types.js'
 
 interface RegisteredSubagent {
@@ -115,6 +118,8 @@ export class AgentHub {
   private readonly policies = new Map<string, PolicyAction>()
   private readonly logs: AgentCallLog[] = []
   private readonly maxLogs = 200
+  private readonly activeRuns = new Map<string, ActiveSubagentRun>()
+  private readonly progressListeners = new Set<(event: SubagentProgressEvent) => void>()
   readonly startedAt = Date.now()
 
   constructor(
@@ -127,6 +132,28 @@ export class AgentHub {
       }
       for (const log of storage.loadLogs(this.maxLogs)) {
         this.logs.push(log)
+      }
+    }
+  }
+
+  listActiveRuns(): ActiveSubagentRun[] {
+    return [...this.activeRuns.values()].sort((a, b) => a.startedAt - b.startedAt)
+  }
+
+  onProgress(listener: (event: SubagentProgressEvent) => void): () => void {
+    this.progressListeners.add(listener)
+    return () => {
+      this.progressListeners.delete(listener)
+    }
+  }
+
+  private emitProgress(event: SubagentProgressEvent): void {
+    this.runnerOptions.onProgress?.(event)
+    for (const listener of this.progressListeners) {
+      try {
+        listener(event)
+      } catch {
+        // Isolate listener failures from subagent execution.
       }
     }
   }
@@ -475,8 +502,42 @@ export class AgentHub {
       ...(options.routeProvider ? { routeProvider: options.routeProvider } : {}),
     }
 
+    const runId = `subrun_${randomUUID().slice(0, 8)}`
+    const now = Date.now()
+    this.activeRuns.set(runId, {
+      runId,
+      agent: agentName,
+      task: task.length > 160 ? `${task.slice(0, 160)}...` : task,
+      startedAt: now,
+      turns: 0,
+      toolCalls: 0,
+      lastEventAt: now,
+    })
+
     try {
-      const res = await runIsolatedSubagent(agentName, item.entry, handoff, this.runnerOptions, options.signal)
+      const res = await runIsolatedSubagent(
+        agentName,
+        item.entry,
+        handoff,
+        {
+          ...this.runnerOptions,
+          runId,
+          onProgress: event => {
+            const current = this.activeRuns.get(runId)
+            if (current) {
+              this.activeRuns.set(runId, {
+                ...current,
+                turns: event.turn ?? current.turns,
+                toolCalls: event.type === 'tool/result' ? current.toolCalls + 1 : current.toolCalls,
+                ...(event.tool ? { lastTool: event.tool } : current.lastTool ? { lastTool: current.lastTool } : {}),
+                lastEventAt: event.timestamp,
+              })
+            }
+            this.emitProgress(event)
+          },
+        },
+        options.signal,
+      )
       item.runCount++
       if (res.isError) item.errorCount++
       item.totalDurationMs += res.durationMs
@@ -496,6 +557,7 @@ export class AgentHub {
         res.durationMs,
         Boolean(res.isError),
         res.content,
+        res.steps,
       )
       return res
     } catch (error) {
@@ -517,6 +579,8 @@ export class AgentHub {
         inputTokens: 0,
         outputTokens: 0,
       }
+    } finally {
+      this.activeRuns.delete(runId)
     }
   }
 
@@ -532,6 +596,7 @@ export class AgentHub {
     durationMs: number,
     isError: boolean,
     output: string,
+    steps?: readonly SubagentTraceStep[],
   ): void {
     const logEntry: AgentCallLog = {
       id: `sub_${randomUUID().slice(0, 8)}`,
@@ -547,6 +612,7 @@ export class AgentHub {
       durationMs,
       isError,
       preview: output.length > 260 ? `${output.slice(0, 260)}...` : output,
+      ...(steps && steps.length > 0 ? { steps } : {}),
     }
     this.logs.unshift(logEntry)
     if (this.logs.length > this.maxLogs) {
